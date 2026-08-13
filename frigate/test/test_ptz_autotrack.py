@@ -19,7 +19,7 @@ import numpy as np
 
 from frigate.camera import PTZMetrics
 from frigate.config import FrigateConfig, ZoomingModeEnum
-from frigate.ptz.autotrack import PtzAutoTracker
+from frigate.ptz.autotrack import ContinuousMoveCalibrator, PtzAutoTracker
 
 CAMERA = "ptz_cam"
 
@@ -417,3 +417,85 @@ class TestSweepAfterLoss(unittest.IsolatedAsyncioTestCase):
 
         self.assertFalse(await tracker._sweep_for_lost_object(CAMERA, config))
         self.assertNotIn(CAMERA, tracker.sweep_state)
+
+
+class TestContinuousMoveCalibrator(unittest.TestCase):
+    """Learns a dead reckoned camera's timings from the moves it makes.
+
+    The guards matter more than the fit: a measurement taken while something
+    large moves through the shot can be confidently wrong, and the result is
+    written back to the user's config.
+    """
+
+    def _perfect_samples(self, calibrator, fov=2.0, ramp=0.3, count=12):
+        # observed = (duration - ramp) / fov
+        for i in range(count):
+            duration = 0.4 + i * 0.1
+            calibrator.add(duration, (duration - ramp) / fov)
+
+    def test_recovers_the_rate_and_the_ramp(self) -> None:
+        c = ContinuousMoveCalibrator()
+        self._perfect_samples(c, fov=2.0, ramp=0.3)
+
+        fov, ramp = c.fit()
+
+        self.assertAlmostEqual(fov, 2.0, places=2)
+        self.assertAlmostEqual(ramp, 0.3, places=2)
+
+    def test_refuses_a_fit_from_too_few_moves(self) -> None:
+        c = ContinuousMoveCalibrator()
+        self._perfect_samples(c, count=3)
+
+        self.assertIsNone(c.fit())
+
+    def test_refuses_a_fit_without_a_spread_of_durations(self) -> None:
+        # all the same size: slope and intercept trade off freely and the ramp
+        # is whatever the noise says
+        c = ContinuousMoveCalibrator()
+        for _ in range(12):
+            c.add(1.0, 0.35)
+
+        self.assertIsNone(c.fit())
+
+    def test_refuses_a_fit_when_the_samples_disagree(self) -> None:
+        # what a busy scene looks like: observations unrelated to the command
+        c = ContinuousMoveCalibrator()
+        noise = [0.4, 0.05, 0.9, 0.1, 0.7, 0.02, 0.5, 0.95, 0.3, 0.15, 0.8, 0.25]
+        for i, observed in enumerate(noise):
+            c.add(0.4 + i * 0.1, observed)
+
+        self.assertIsNone(c.fit())
+
+    def test_refuses_a_fit_when_travel_shrinks_with_duration(self) -> None:
+        c = ContinuousMoveCalibrator()
+        for i in range(12):
+            c.add(0.4 + i * 0.1, 0.8 - i * 0.05)
+
+        self.assertIsNone(c.fit())
+
+    def test_never_reports_a_negative_ramp(self) -> None:
+        # a camera cannot start moving before it is told to
+        c = ContinuousMoveCalibrator()
+        for i in range(12):
+            duration = 0.4 + i * 0.1
+            c.add(duration, (duration + 0.5) / 2.0)
+
+        fov, ramp = c.fit()
+        self.assertGreaterEqual(ramp, 0.0)
+
+    def test_ignores_moves_that_went_nowhere(self) -> None:
+        c = ContinuousMoveCalibrator()
+        self._perfect_samples(c)
+        before = len(c.samples)
+
+        c.add(0.5, 0.0)
+        c.add(0.0, 0.3)
+
+        self.assertEqual(len(c.samples), before)
+
+    def test_keeps_only_the_most_recent_samples(self) -> None:
+        # the camera's behaviour can change, e.g. if speeds are retuned
+        c = ContinuousMoveCalibrator(limit=10)
+        self._perfect_samples(c, count=30)
+
+        self.assertEqual(len(c.samples), 10)

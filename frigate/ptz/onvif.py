@@ -941,6 +941,16 @@ class OnvifController:
             f"velocity: {velocity} pan/tilt duration: {pan_tilt_duration} zoom duration: {zoom_duration}"
         )
 
+        # Record what was asked of the motor so the autotracker can pair it with
+        # how far the view actually moved, and calibrate itself from real moves.
+        # Only a move on a single axis is useful: with both running the observed
+        # shift cannot be attributed to either one.
+        self.cams[camera_name]["last_commanded_move"] = {
+            "pan_duration": pan_duration,
+            "tilt_duration": tilt_duration,
+            "magnification": magnification,
+        }
+
         if not tuning.per_axis_stop and pan_tilt_duration > 0 and zoom_duration > 0:
             # camera cannot stop one axis at a time, so move them in turn
             await self._timed_continuous_move(

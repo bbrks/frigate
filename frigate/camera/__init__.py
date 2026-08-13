@@ -52,6 +52,16 @@ class PTZMetrics:
     max_zoom: Synchronized
     min_zoom: Synchronized
 
+    # How far the view actually shifted during the last completed move, as a
+    # fraction of the frame. Measured in the camera process by the motion
+    # estimator, which already computes it to keep tracked objects across moves,
+    # and read by the autotracker to calibrate cameras it can only dead reckon.
+    # move_observation_id changes with each new measurement so a reader can tell
+    # a fresh one from the last.
+    move_observed_x: Synchronized
+    move_observed_y: Synchronized
+    move_observation_id: Synchronized
+
     tracking_active: Event
     motor_stopped: Event
     reset: Event
@@ -65,6 +75,10 @@ class PTZMetrics:
         self.zoom_level = mp.Value("d", 0)  # type: ignore[assignment]
         self.max_zoom = mp.Value("d", 0)  # type: ignore[assignment]
         self.min_zoom = mp.Value("d", 0)  # type: ignore[assignment]
+
+        self.move_observed_x = mp.Value("d", 0)  # type: ignore[assignment]
+        self.move_observed_y = mp.Value("d", 0)  # type: ignore[assignment]
+        self.move_observation_id = mp.Value("i", 0)  # type: ignore[assignment]
 
         self.tracking_active = mp.Event()
         self.motor_stopped = mp.Event()

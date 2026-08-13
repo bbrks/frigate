@@ -76,7 +76,48 @@ class PtzMotionEstimator:
         self.coord_transformations = None
         self.ptz_metrics = ptz_metrics
         self.ptz_metrics.reset.set()
+        # view position at the start of the move in progress, and the most recent
+        # one, so the total shift can be published once the move finishes
+        self.move_start_position: np.ndarray | None = None
+        self.move_last_position: np.ndarray | None = None
         logger.debug(f"{config.name}: Motion estimator init")
+
+    def _observed_position(self) -> np.ndarray | None:
+        """Where the view now sits, in pixels, relative to the reference frame."""
+        if self.coord_transformations is None:
+            return None
+
+        try:
+            return np.array(self.coord_transformations.rel_to_abs([[0, 0]])[0])
+        except Exception:
+            return None
+
+    def _publish_move_observation(self) -> None:
+        """Report how far the view shifted over the move that just ended.
+
+        The autotracker cannot ask a camera without position feedback how far it
+        travelled, so this measurement is the only ground truth available for
+        calibrating one. It costs nothing extra: the transform is already
+        computed to carry tracked objects across the move.
+        """
+        if self.move_start_position is None or self.move_last_position is None:
+            return
+
+        shift = self.move_last_position - self.move_start_position
+        height, width = self.camera_config.frame_shape[:2]
+
+        self.ptz_metrics.move_observed_x.value = float(shift[0]) / width
+        self.ptz_metrics.move_observed_y.value = float(shift[1]) / height
+        self.ptz_metrics.move_observation_id.value += 1
+
+        logger.debug(
+            f"{self.camera_config.name}: Move shifted the view by "
+            f"{self.ptz_metrics.move_observed_x.value:.3f} x "
+            f"{self.ptz_metrics.move_observed_y.value:.3f} of the frame"
+        )
+
+        self.move_start_position = None
+        self.move_last_position = None
 
     def motion_estimator(
         self,
@@ -108,11 +149,17 @@ class PtzMotionEstimator:
 
             self.coord_transformations = None
 
-        if ptz_moving_at_frame_time(
+        moving = ptz_moving_at_frame_time(
             frame_time,
             self.ptz_metrics.start_time.value,
             self.ptz_metrics.stop_time.value,
-        ):
+        )
+
+        # the move has ended, so report the total shift it produced
+        if not moving and self.move_start_position is not None:
+            self._publish_move_observation()
+
+        if moving:
             logger.debug(
                 f"{camera}: Motion estimator running - frame time: {frame_time}"
             )
@@ -168,6 +215,12 @@ class PtzMotionEstimator:
                 self.coord_transformations = None
                 self.ptz_metrics.reset.set()
 
+            position = self._observed_position()
+            if position is not None:
+                if self.move_start_position is None:
+                    self.move_start_position = position
+                self.move_last_position = position
+
             try:
                 logger.debug(
                     f"{camera}: Motion estimator transformation: {self.coord_transformations.rel_to_abs([[0, 0]])}"
@@ -178,6 +231,81 @@ class PtzMotionEstimator:
             self.frame_manager.close(frame_name)
 
         return self.coord_transformations
+
+
+class ContinuousMoveCalibrator:
+    """Learns the timings a dead reckoned camera needs, from the moves it makes.
+
+    Every move yields one sample: the duration commanded, and the fraction of a
+    frame the view actually shifted. A line through those samples recovers both
+    unknowns at once,
+
+        observed = duration / fov_seconds - ramp_seconds / fov_seconds
+
+    where the slope gives the sustained travel rate and the intercept gives the
+    time lost while the motor gets up to speed. Both are needed: a single ratio
+    cannot tell a camera that travels too far from one that merely takes a
+    moment to start.
+
+    A fit is only offered once the samples span a range of durations and agree
+    with each other. A measurement taken while something large moves through the
+    shot can be confidently wrong, so the guards matter more than the fit does.
+    """
+
+    # enough spread that slope and intercept are separable rather than trading
+    # off against each other
+    MIN_SAMPLES = 8
+    MIN_DURATION_SPREAD = 1.5
+    MIN_CORRELATION = 0.8
+
+    # a fit outside these is not a plausible camera
+    MIN_FOV_SECONDS = 0.05
+    MAX_FOV_SECONDS = 60.0
+    MAX_RAMP_SECONDS = 5.0
+
+    def __init__(self, limit: int = AUTOTRACKING_MAX_MOVE_METRICS) -> None:
+        self.samples: deque = deque(maxlen=limit)
+
+    def add(self, duration: float, observed: float) -> None:
+        """Record a move: seconds commanded, fraction of a frame travelled."""
+        if duration > 0 and observed > 0:
+            self.samples.append((duration, observed))
+
+    def fit(self) -> tuple[float, float] | None:
+        """Return (fov_seconds, ramp_seconds), or None if not yet trustworthy."""
+        if len(self.samples) < self.MIN_SAMPLES:
+            return None
+
+        durations = np.array([s[0] for s in self.samples])
+        observed = np.array([s[1] for s in self.samples])
+
+        # without a spread of durations the intercept is unconstrained, and the
+        # fit will happily trade ramp against rate to no useful end
+        if durations.max() < durations.min() * self.MIN_DURATION_SPREAD:
+            return None
+
+        if np.std(durations) == 0 or np.std(observed) == 0:
+            return None
+
+        correlation = abs(np.corrcoef(durations, observed)[0, 1])
+        if correlation < self.MIN_CORRELATION:
+            return None
+
+        slope, intercept = np.polyfit(durations, observed, 1)
+
+        if slope <= 0:
+            return None
+
+        fov_seconds = 1.0 / slope
+        ramp_seconds = -intercept * fov_seconds
+
+        if not self.MIN_FOV_SECONDS <= fov_seconds <= self.MAX_FOV_SECONDS:
+            return None
+
+        # a negative ramp would mean the camera moved before being told to
+        ramp_seconds = min(max(ramp_seconds, 0.0), self.MAX_RAMP_SECONDS)
+
+        return float(fov_seconds), float(ramp_seconds)
 
 
 class PtzAutoTrackerThread(threading.Thread):
@@ -254,6 +382,9 @@ class PtzAutoTracker:
         self.search_issued: dict[str, bool] = {}
         # in-progress sweep: {"direction": float, "taken": int, "next_at": float}
         self.sweep_state: dict[str, dict] = {}
+        # self-calibration for cameras driven by timed moves, per axis
+        self.move_calibrators: dict[str, dict[str, ContinuousMoveCalibrator]] = {}
+        self.last_observation_id: dict[str, int] = {}
 
         self.config_subscriber = CameraConfigUpdateSubscriber(
             self.config,
@@ -415,7 +546,13 @@ class PtzAutoTracker:
                     )
 
             if camera_config.onvif.autotracking.calibrate_on_startup:
-                await self._calibrate_camera(camera)
+                # a dead reckoned camera needs its own timings measured, not the
+                # movement weights, which would only learn back the durations it
+                # was told to use
+                if self.onvif.cams[camera].get("emulate_relative_move"):
+                    await self._calibrate_continuous_move(camera)
+                else:
+                    await self._calibrate_camera(camera)
 
         self.ptz_metrics[camera].tracking_active.clear()
         self.dispatcher.publish(f"{camera}/ptz_autotracker/active", "OFF", retain=False)
@@ -436,6 +573,64 @@ class PtzAutoTracker:
                 ].onvif.autotracking.movement_weights
             },
         )
+
+    async def _calibrate_continuous_move(self, camera):
+        """Seed the timings for a dead reckoned camera by making measured moves.
+
+        The same measurement the camera makes during normal tracking, but
+        gathered deliberately over a spread of move sizes so a usable fit exists
+        before the first object is ever tracked. Refinement then continues from
+        real moves.
+        """
+        camera_config = self.config.cameras[camera]
+        autotracker_config = camera_config.onvif.autotracking
+
+        self.calibrating[camera] = True
+        logger.info(f"{camera}: Calibrating continuous move timings")
+
+        self.move_calibrators[camera] = {
+            "pan": ContinuousMoveCalibrator(),
+            "tilt": ContinuousMoveCalibrator(),
+        }
+
+        if autotracker_config.return_preset:
+            await self.onvif._move_to_preset(
+                camera, autotracker_config.return_preset.lower()
+            )
+            await asyncio.sleep(5)
+
+        # a spread of sizes, alternating direction to stay near the preset and
+        # away from the ends of the camera's travel
+        for index, amount in enumerate([0.3, 0.5, 0.7, 0.9] * 3):
+            for axis in ("pan", "tilt"):
+                direction = amount if index % 2 == 0 else -amount
+                pan = direction if axis == "pan" else 0
+                tilt = direction if axis == "tilt" else 0
+
+                await self.onvif._move_relative(camera, pan, tilt, 0, 1)
+
+                while not self.ptz_metrics[camera].motor_stopped.is_set():
+                    await self.onvif.get_camera_status(camera)
+
+                # the observation is published by the camera process once it sees
+                # frames from after the move, which lag the move itself
+                await asyncio.sleep(3)
+                self._collect_move_observation(camera)
+
+        if autotracker_config.return_preset:
+            await self.onvif._move_to_preset(
+                camera, autotracker_config.return_preset.lower()
+            )
+
+        self.calibrating[camera] = False
+
+        pan_samples = len(self.move_calibrators[camera]["pan"].samples)
+        tilt_samples = len(self.move_calibrators[camera]["tilt"].samples)
+        logger.info(
+            f"{camera}: Calibration gathered {pan_samples} pan and {tilt_samples} tilt measurements"
+        )
+
+        self._apply_move_calibration(camera)
 
     async def _calibrate_camera(self, camera):
         # move the camera from the preset in steps and measure the time it takes to move that amount
@@ -1535,6 +1730,86 @@ class PtzAutoTracker:
                     ** (1 / self.zoom_factor[camera])
                 }
 
+    def _collect_move_observation(self, camera) -> None:
+        """Pair the last commanded move with how far the view actually shifted.
+
+        Only single-axis moves are usable. When pan and tilt run together the
+        observed shift cannot be attributed to either, and feeding that in would
+        corrupt both axes' timings.
+        """
+        calibrators = self.move_calibrators.get(camera)
+
+        if calibrators is None:
+            return
+
+        observation_id = self.ptz_metrics[camera].move_observation_id.value
+
+        if observation_id == self.last_observation_id.get(camera):
+            return
+
+        self.last_observation_id[camera] = observation_id
+
+        commanded = self.onvif.cams.get(camera, {}).get("last_commanded_move")
+
+        if not commanded:
+            return
+
+        pan_duration = commanded["pan_duration"]
+        tilt_duration = commanded["tilt_duration"]
+        magnification = commanded.get("magnification", 1.0) or 1.0
+
+        # a zoomed in frame covers less scene, so normalize the observation back
+        # to what it would have been at the wide end where the timings are held
+        observed_x = abs(self.ptz_metrics[camera].move_observed_x.value) / magnification
+        observed_y = abs(self.ptz_metrics[camera].move_observed_y.value) / magnification
+
+        if pan_duration > 0 and tilt_duration == 0:
+            calibrators["pan"].add(pan_duration, observed_x)
+        elif tilt_duration > 0 and pan_duration == 0:
+            calibrators["tilt"].add(tilt_duration, observed_y)
+
+    def _apply_move_calibration(self, camera) -> None:
+        """Write back timings once a fit is trustworthy, and only if it changed."""
+        camera_config = self.config.cameras[camera]
+        tuning = camera_config.onvif.continuous_move
+        calibrators = self.move_calibrators.get(camera)
+
+        if calibrators is None:
+            return
+
+        updates: dict[str, Any] = {}
+
+        for axis, current_fov in (
+            ("pan", tuning.pan_fov_seconds),
+            ("tilt", tuning.tilt_fov_seconds),
+        ):
+            fitted = calibrators[axis].fit()
+
+            if fitted is None:
+                continue
+
+            fov_seconds, ramp_seconds = fitted
+
+            # leave the config alone for a change too small to be worth a write
+            if abs(fov_seconds - current_fov) / current_fov < 0.1:
+                continue
+
+            logger.info(
+                f"{camera}: Calibrated {axis} from {len(calibrators[axis].samples)} moves: "
+                f"{axis}_fov_seconds {current_fov:.2f} -> {fov_seconds:.2f}, "
+                f"ramp_seconds -> {ramp_seconds:.2f}"
+            )
+
+            setattr(tuning, f"{axis}_fov_seconds", round(fov_seconds, 3))
+            tuning.ramp_seconds = round(ramp_seconds, 3)
+
+            prefix = f"cameras.{camera}.onvif.continuous_move"
+            updates[f"{prefix}.{axis}_fov_seconds"] = round(fov_seconds, 3)
+            updates[f"{prefix}.ramp_seconds"] = round(ramp_seconds, 3)
+
+        if updates:
+            update_yaml_file_bulk(find_config_file(), updates)
+
     async def _search_for_lost_object(self, camera, autotracker_config) -> None:
         """Carry on after an object is lost off the edge of the frame.
 
@@ -1729,6 +2004,15 @@ class PtzAutoTracker:
         # regularly update camera status
         if not self.ptz_metrics[camera].motor_stopped.is_set():
             await self.onvif.get_camera_status(camera)
+
+        if self.onvif.cams.get(camera, {}).get("emulate_relative_move"):
+            if camera not in self.move_calibrators:
+                self.move_calibrators[camera] = {
+                    "pan": ContinuousMoveCalibrator(),
+                    "tilt": ContinuousMoveCalibrator(),
+                }
+            self._collect_move_observation(camera)
+            self._apply_move_calibration(camera)
 
         await self._search_for_lost_object(camera, autotracker_config)
 

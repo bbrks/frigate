@@ -216,6 +216,18 @@ cameras:
 
 Calibration works normally on these cameras and is still recommended. It measures the real round trip time and travel rate of your emulated moves, which Frigate uses to predict where an object will be once a move completes.
 
+### Automatic calibration
+
+Frigate can measure these values itself. Set `calibrate_on_startup: true` and it makes a series of moves at startup, comparing video frames before and after each one to see how far the view actually shifted. The measurement costs nothing extra: it is the same camera displacement the motion estimator already computes to carry tracked objects across a move.
+
+Calibration continues during normal running. Every real tracking move is another sample, so the timings keep improving as the camera is used, and adapt if you change speeds later.
+
+Values are written back to your config only when the fit is trustworthy: enough moves, spanning a range of sizes, that agree with one another. A camera watching a busy scene produces measurements that look confident but are wrong, so Frigate would rather keep your existing values than replace them with noise. When it does update them it says so in the log.
+
+Only single-axis moves are used. With pan and tilt running together the observed shift cannot be attributed to either one.
+
+You can still measure by hand with `testing-scripts/ptz_continuous_tune.py`, which is useful for a first look at an unknown camera or to check what Frigate has settled on.
+
 ### Tuning
 
 `pan_fov_seconds` and `tilt_fov_seconds` are the time to move the view by **one full frame**, which is what the tuning script measures. Note that an object at the very edge of the frame is only half a frame from the centre, so a move to centre it takes half that time. Frigate accounts for this; you do not need to.
