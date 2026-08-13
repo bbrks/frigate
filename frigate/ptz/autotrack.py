@@ -250,6 +250,10 @@ class PtzAutoTracker:
         self.move_coefficients: dict[str, object] = {}
         self.zoom_time: dict[str, float] = {}
         self.zoom_factor: dict[str, object] = {}
+        # one search per lost object, so it does not sweep away indefinitely
+        self.search_issued: dict[str, bool] = {}
+        # in-progress sweep: {"direction": float, "taken": int, "next_at": float}
+        self.sweep_state: dict[str, dict] = {}
 
         self.config_subscriber = CameraConfigUpdateSubscriber(
             self.config,
@@ -345,6 +349,8 @@ class PtzAutoTracker:
         # These capability checks must run whether or not this call was the one that
         # initialized onvif, because the camera may already have been initialized by
         # the UI or a manual PTZ command before autotracking was set up.
+        # "pt-r-fov" may be emulated with timed continuous moves, which the
+        # autotracker does not need to distinguish.
         if "pt-r-fov" not in self.onvif.cams[camera]["features"]:
             logger.warning(
                 f"Disabling autotracking for {camera}: FOV relative movement not supported"
@@ -1440,6 +1446,8 @@ class PtzAutoTracker:
                     f"{camera}/ptz_autotracker/active", "ON", retain=False
                 )
                 self.tracked_object[camera] = obj
+                self.search_issued[camera] = False
+                self.sweep_state.pop(camera, None)
 
                 self.tracked_object_history[camera].append(copy.deepcopy(obj.obj_data))
                 self._autotrack_move_ptz(camera, obj)
@@ -1500,6 +1508,8 @@ class PtzAutoTracker:
                         f"{camera}: Reacquired object: {obj.obj_data['id']} {obj.obj_data['box']} {obj.obj_data['frame_time']}"
                     )
                     self.tracked_object[camera] = obj
+                    self.search_issued[camera] = False
+                    self.sweep_state.pop(camera, None)
 
                     self.tracked_object_history[camera].clear()
                     self.tracked_object_history[camera].append(
@@ -1525,6 +1535,180 @@ class PtzAutoTracker:
                     ** (1 / self.zoom_factor[camera])
                 }
 
+    async def _search_for_lost_object(self, camera, autotracker_config) -> None:
+        """Carry on after an object is lost off the edge of the frame.
+
+        A PTZ that cannot keep up with a fast object loses it at the frame edge.
+        Stopping there leaves the camera pointed at the one place the object is
+        known not to be, so instead keep going the way it was heading and widen
+        the shot. Runs once per lost object; if that does not find it, the normal
+        return to preset takes over.
+        """
+        search = autotracker_config.search_on_loss
+
+        # Nothing below is worth logging: these are the ordinary states this runs
+        # in many times a second, not reasons a search was declined.
+        if (
+            not search.enabled
+            or self.tracked_object[camera] is not None
+            or not self.tracked_object_history[camera]
+            or self.search_issued.get(camera)
+        ):
+            return
+
+        # Past this point an object has genuinely been lost, so say why a search
+        # does or does not happen. Without this a search that never fires is
+        # indistinguishable from one that fired and did nothing.
+        last = self.tracked_object_history[camera][-1]
+        elapsed = self.ptz_metrics[camera].frame_time.value - last["frame_time"]
+
+        # an old direction says nothing about where the object is now
+        if elapsed > search.duration:
+            logger.debug(
+                f"{camera}: Not searching, object was lost {elapsed:.1f}s ago which is "
+                f"beyond the {search.duration}s search window"
+            )
+            self.search_issued[camera] = True
+            return
+
+        # Only chase something that left the frame. An object that vanished from
+        # the middle was a detection failure, and the camera is already pointing
+        # at the best guess of where it is.
+        if not self._touching_frame_edges(camera, last["box"]):
+            logger.debug(
+                f"{camera}: Not searching, object was lost at {last['box']} which is "
+                "not against a frame edge, so it was a detection failure rather than "
+                "the camera falling behind"
+            )
+            self.search_issued[camera] = True
+            return
+
+        velocity = np.mean(last.get("estimate_velocity", np.zeros((2, 2))), axis=0)
+
+        if not np.any(np.round(velocity)):
+            logger.debug(
+                f"{camera}: Not searching, object had no measurable velocity "
+                f"({velocity}) so there is no direction to continue in"
+            )
+            self.search_issued[camera] = True
+            return
+
+        self.search_issued[camera] = True
+
+        # velocity is in pixels per frame, and only its direction matters here:
+        # the distance to travel is a configured guess, not a measurement
+        magnitude = np.linalg.norm(velocity)
+        pan = float(velocity[0] / magnitude) * search.distance
+        # image y grows downward while tilt is positive upward
+        tilt = float(-velocity[1] / magnitude) * search.distance
+
+        logger.info(
+            f"{camera}: Object lost at the frame edge after {elapsed:.1f}s, searching "
+            f"pan: {pan:.2f} tilt: {tilt:.2f} (velocity {velocity.round(1)})"
+        )
+
+        if (
+            search.zoom_out
+            and autotracker_config.zooming != ZoomingModeEnum.disabled
+            and "zoom-a" in self.onvif.cams[camera]["features"]
+        ):
+            # widen first so the pan lands with as much of the scene visible as
+            # possible, rather than sweeping a narrow view past the object
+            await self.onvif._zoom_absolute(camera, 0, 1)
+
+            while not self.ptz_metrics[camera].motor_stopped.is_set():
+                await self.onvif.get_camera_status(camera)
+
+        await self.onvif._move_relative(camera, pan, tilt, 0, 1)
+
+    async def _sweep_for_lost_object(self, camera, autotracker_config) -> bool:
+        """Scan the wider scene in steps after the object is still not found.
+
+        Returns True while a sweep is in progress, so the caller can hold off
+        returning to the preset until it has finished.
+
+        Frigate suppresses object detection while the PTZ is moving, so this
+        cannot be one continuous pan: the camera would sweep straight past the
+        object without ever running a detection. Instead it takes a step per
+        call and waits, giving detection a window of clear frames each time.
+        """
+        sweep = autotracker_config.search_on_loss.sweep
+        state = self.sweep_state.get(camera)
+
+        if self.tracked_object[camera] is not None:
+            if state:
+                logger.info(
+                    f"{camera}: Object found again after {state['taken']} sweep steps"
+                )
+                self.sweep_state.pop(camera, None)
+            return False
+
+        if not (
+            autotracker_config.search_on_loss.enabled
+            and sweep.enabled
+            and self.tracked_object_history[camera]
+        ):
+            return False
+
+        # the directional search gets first refusal; it is a far better guess
+        # than scanning, so only start once it has been tried
+        if not self.search_issued.get(camera):
+            return False
+
+        now = self.ptz_metrics[camera].frame_time.value
+
+        if state is None:
+            # sweep the way the object was last heading, so the most likely
+            # ground is covered first
+            velocity = np.mean(
+                self.tracked_object_history[camera][-1].get(
+                    "estimate_velocity", np.zeros((2, 2))
+                ),
+                axis=0,
+            )
+            direction = 1.0 if velocity[0] >= 0 else -1.0
+            state = {"direction": direction, "taken": 0, "next_at": now + sweep.pause}
+            self.sweep_state[camera] = state
+            logger.info(
+                f"{camera}: Starting sweep of {sweep.steps} steps "
+                f"{'right' if direction > 0 else 'left'} to look for the lost object"
+            )
+            return True
+
+        if state["taken"] >= sweep.steps:
+            return False
+
+        # hold position until detection has had its window, and never stack a
+        # move on top of one still running
+        if (
+            now < state["next_at"]
+            or not self.ptz_metrics[camera].motor_stopped.is_set()
+        ):
+            return True
+
+        state["taken"] += 1
+
+        logger.debug(
+            f"{camera}: Sweep step {state['taken']} of {sweep.steps}",
+        )
+
+        await self.onvif._move_relative(
+            camera, state["direction"] * sweep.step_distance, 0, 0, 1
+        )
+
+        # Start the pause from where the camera came to rest, not from where the
+        # step was decided. The move blocks for as long as it takes to run, so
+        # timing the pause from before it would leave only the remainder for
+        # detection, and a slow step could consume the pause entirely.
+        state["next_at"] = self.ptz_metrics[camera].frame_time.value + sweep.pause
+
+        if state["taken"] >= sweep.steps:
+            logger.info(
+                f"{camera}: Sweep finished after {sweep.steps} steps without finding the object"
+            )
+
+        return True
+
     async def camera_maintenance(self, camera):
         # bail and don't check anything if we're not set up yet, calibrating, or
         # tracking an object. a camera enabled at runtime has no autotracker_init
@@ -1545,6 +1729,13 @@ class PtzAutoTracker:
         # regularly update camera status
         if not self.ptz_metrics[camera].motor_stopped.is_set():
             await self.onvif.get_camera_status(camera)
+
+        await self._search_for_lost_object(camera, autotracker_config)
+
+        # A sweep is a deliberate excursion away from the scene, so let it run to
+        # the end rather than yanking the camera back to the preset midway.
+        if await self._sweep_for_lost_object(camera, autotracker_config):
+            return
 
         # return to preset if tracking is over
         if (

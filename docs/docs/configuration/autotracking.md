@@ -68,6 +68,7 @@ Navigate to <NavPath path="Settings > Camera configuration > ONVIF" /> for the d
 | **Required Zones**      | Zones an object must enter to begin autotracking                                                                                     |
 | **Return Preset**       | Name of ONVIF preset in camera firmware to return to when tracking ends (default: home)                                              |
 | **Return timeout**      | Seconds to delay before returning to preset (default: 10)                                                                            |
+| **Search after losing an object** | Keep panning in the object's last known direction when it is lost at the edge of the frame (default: false)               |
 
 Cameras without FOV RelativeMove also gain **Movement mode** and **Continuous move tuning** in the same ONVIF section, under **Advanced**. See [Cameras without FOV RelativeMove](#cameras-without-fov-relativemove).
 
@@ -248,6 +249,60 @@ Get pan and tilt tracking well before enabling zooming. Then:
 3. Set `zooming: absolute`. Frigate drives zoom separately from pan and tilt in this mode, which is the more forgiving of the two.
 
 `zooming: relative` moves zoom at the same time as pan and tilt. It needs the camera to honor an ONVIF stop that targets a single axis; if yours ignores that, set `per_axis_stop: false` and Frigate will move the axes in sequence instead.
+
+## When the camera cannot keep up
+
+A PTZ that moves more slowly than the object it is following will eventually lose it off the edge of the frame. By default Frigate then stops where the object was last seen and waits for something to reappear in that view, which is the one place the object is known not to be.
+
+`search_on_loss` keeps the camera moving in the direction the object was travelling, and optionally widens the shot, giving it a chance to catch up:
+
+```yaml
+autotracking:
+  search_on_loss:
+    enabled: true
+    # only act on a heading this fresh, in seconds
+    duration: 2.0
+    # how far to continue, as a fraction from centre to frame edge
+    distance: 1.0
+    # widen the view while searching, if zooming is enabled
+    zoom_out: true
+```
+
+It only triggers when the object was **touching the edge of the frame** and had a measurable velocity. An object that disappears from the middle of the shot was a detection failure rather than something outpacing the camera, and the camera is already pointing at the best guess of where it is.
+
+It runs once per lost object. If that single move does not find it, the normal `timeout` and return to preset take over, so a bad guess cannot sweep the camera away from the scene.
+
+### Sweeping as a last resort
+
+If continuing in the object's direction is not enough, a sweep scans further afield:
+
+```yaml
+autotracking:
+  search_on_loss:
+    enabled: true
+    sweep:
+      enabled: true
+      # how many moves to make
+      steps: 8
+      # how far each move goes, as a fraction from centre to frame edge
+      step_distance: 1.0
+      # seconds to hold still after each step
+      pause: 1.5
+```
+
+The sweep moves in **discrete steps rather than one continuous pan**. Frigate suppresses object detection while the PTZ is moving, so a camera panning steadily would sweep straight past the object without ever running a detection on it. Each step is followed by a `pause` long enough for detection to catch up.
+
+`steps` multiplied by `step_distance`, halved, gives the number of frame widths covered: the default of 8 steps at 1.0 covers four frame widths either side of where the object was lost. A `step_distance` of 1.0 moves the view by half a frame, so consecutive views overlap and nothing is skipped between them.
+
+The sweep starts in the direction the object was last travelling, stops the moment the object is found, and suppresses the return to preset until it has finished so it is not yanked back mid-scan.
+
+:::warning
+
+A sweep deliberately points the camera well away from the scene, for `steps` multiplied by `pause` seconds at minimum. Anything happening in front of the camera during that time is missed. It is off by default for that reason, and is best reserved for cameras whose PTZ genuinely cannot keep up.
+
+:::
+
+Note this is a guess, not tracking: nothing is detected during the move. Raising motor speed is the better first answer if your camera has headroom, since keeping the object in frame beats searching for it afterwards.
 
 ## Best practices and considerations
 

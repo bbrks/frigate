@@ -1098,6 +1098,32 @@ cameras:
         return_preset: home
         # Optional: Seconds to delay before returning to preset. (default: shown below)
         timeout: 10
+        # Optional: keep moving when a fast object is lost off the edge of the frame.
+        # Without this Frigate stops where the object was last seen, which is the one
+        # place it is known not to be.
+        search_on_loss:
+          # Optional: enable searching after a loss (default: shown below)
+          enabled: False
+          # Optional: only search if the object was lost this recently, in seconds.
+          duration: 2.0
+          # Optional: how far to continue, as a fraction from centre to frame edge.
+          distance: 1.0
+          # Optional: widen the view while searching. Needs zooming to be enabled.
+          zoom_out: True
+          # Optional: last resort scan of the wider scene if continuing in the
+          # object's direction did not find it. Points the camera away from the
+          # scene for a while, so it is off by default.
+          sweep:
+            # Optional: enable the sweep (default: shown below)
+            enabled: False
+            # Optional: how many moves to make.
+            steps: 8
+            # Optional: how far each move goes, as a fraction from centre to edge.
+            step_distance: 1.0
+            # Optional: seconds to hold still after each step. Detection is
+            # suppressed while the camera moves, so without this the sweep would
+            # scan past the object without ever seeing it.
+            pause: 1.5
         # Optional: Values generated automatically by a camera calibration. Do not modify these manually. (default: shown below)
         movement_weights: []
 

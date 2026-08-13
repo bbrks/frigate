@@ -11,6 +11,8 @@ __all__ = [
     "OnvifConfig",
     "PtzAutotrackConfig",
     "PtzContinuousMoveConfig",
+    "PtzSearchOnLossConfig",
+    "PtzSweepConfig",
     "ZoomingModeEnum",
 ]
 
@@ -152,6 +154,83 @@ class PtzContinuousMoveConfig(FrigateBaseModel):
     )
 
 
+class PtzSweepConfig(FrigateBaseModel):
+    """A last resort scan of the wider scene after an object is lost.
+
+    Moves in discrete steps rather than one continuous pan, because Frigate
+    suppresses object detection while the PTZ is moving. A camera swinging
+    steadily past the object would never see it, so each step is followed by a
+    pause long enough for detection to run.
+    """
+
+    enabled: bool = Field(
+        default=False,
+        title="Sweep the scene as a last resort",
+        description="After continuing in the object's last direction has failed, scan further afield in steps. Moves the camera well away from the scene, so it is off by default.",
+    )
+    steps: int = Field(
+        default=8,
+        title="Sweep steps",
+        description="How many moves to make. Steps multiplied by step distance, halved, gives the number of frame widths covered.",
+        ge=1,
+        le=60,
+    )
+    step_distance: float = Field(
+        default=1.0,
+        title="Sweep step size",
+        description="How far to move each step, as a fraction from centre to frame edge. 1.0 moves the view by half a frame, so consecutive steps overlap and nothing is skipped past.",
+        gt=0.0,
+        le=1.0,
+    )
+    pause: float = Field(
+        default=3.0,
+        title="Pause between steps",
+        description="Seconds to hold still after each step, timed from when the camera comes to rest. Object detection is suppressed while the camera moves, so this is the only window the sweep gets to see anything. It needs to cover the delay on the video stream as well as several detection frames, so raise it if the sweep steps past objects that were there.",
+        ge=0.5,
+        le=30.0,
+    )
+
+
+class PtzSearchOnLossConfig(FrigateBaseModel):
+    """Keep moving after a fast object leaves the frame.
+
+    A PTZ that cannot keep up loses the object off the edge, and Frigate
+    normally stops dead and waits for it to reappear inside the same view. That
+    view is exactly where the object no longer is. Carrying on in the direction
+    it was heading, and widening the shot, gives it a chance to come back.
+    """
+
+    enabled: bool = Field(
+        default=False,
+        title="Search after losing an object",
+        description="Keep panning in the object's last known direction when it is lost at the edge of the frame, instead of stopping where it was last seen.",
+    )
+    duration: float = Field(
+        default=2.0,
+        title="Search window",
+        description="Only search if the object was lost within this many seconds. Prevents a stale direction being acted on long after the fact.",
+        gt=0.0,
+        le=30.0,
+    )
+    distance: float = Field(
+        default=1.0,
+        title="Search distance",
+        description="How far to continue, as a fraction of the frame from centre to edge. 1.0 moves the view by half a frame.",
+        gt=0.0,
+        le=1.0,
+    )
+    zoom_out: bool = Field(
+        default=True,
+        title="Zoom out while searching",
+        description="Widen the field of view when the object is lost, so there is more chance of catching it again. Only applies when zooming is enabled.",
+    )
+    sweep: PtzSweepConfig = Field(
+        default_factory=PtzSweepConfig,
+        title="Sweep as a last resort",
+        description="Scan further afield in steps if continuing in the object's last direction did not find it.",
+    )
+
+
 class PtzAutotrackConfig(FrigateBaseModel):
     enabled: bool = Field(
         default=False,
@@ -194,6 +273,11 @@ class PtzAutotrackConfig(FrigateBaseModel):
         default=10,
         title="Return timeout",
         description="Wait this many seconds after losing tracking before returning camera to preset position.",
+    )
+    search_on_loss: PtzSearchOnLossConfig = Field(
+        default_factory=PtzSearchOnLossConfig,
+        title="Search after losing an object",
+        description="What to do when a moving object is lost off the edge of the frame.",
     )
     movement_weights: str | list[str] | None = Field(
         default_factory=list,

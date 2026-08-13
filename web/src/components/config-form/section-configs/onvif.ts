@@ -7,6 +7,8 @@ const onvif: SectionConfigOverrides = {
       autotracking: "/configuration/autotracking",
       "autotracking.calibrate_on_startup":
         "/configuration/autotracking#calibration",
+      "autotracking.search_on_loss":
+        "/configuration/autotracking#when-the-camera-cannot-keep-up",
       movement_mode:
         "/configuration/autotracking#cameras-without-fov-relativemove",
       continuous_move:
