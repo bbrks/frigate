@@ -342,28 +342,31 @@ class PtzAutoTracker:
                 self.ptz_metrics[camera].autotracker_enabled.value = False
                 return
 
-            if "pt-r-fov" not in self.onvif.cams[camera]["features"]:
-                logger.warning(
-                    f"Disabling autotracking for {camera}: FOV relative movement not supported"
-                )
-                camera_config.onvif.autotracking.enabled = False
-                self.ptz_metrics[camera].autotracker_enabled.value = False
-                return
+        # These capability checks must run whether or not this call was the one that
+        # initialized onvif, because the camera may already have been initialized by
+        # the UI or a manual PTZ command before autotracking was set up.
+        if "pt-r-fov" not in self.onvif.cams[camera]["features"]:
+            logger.warning(
+                f"Disabling autotracking for {camera}: FOV relative movement not supported"
+            )
+            camera_config.onvif.autotracking.enabled = False
+            self.ptz_metrics[camera].autotracker_enabled.value = False
+            return
 
-            move_status_supported = await self.onvif.get_service_capabilities(camera)
+        move_status_supported = await self.onvif.get_service_capabilities(camera)
 
-            if not (
-                isinstance(move_status_supported, bool) and move_status_supported
-            ) and not (
-                isinstance(move_status_supported, str)
-                and move_status_supported.lower() == "true"
-            ):
-                logger.warning(
-                    f"Disabling autotracking for {camera}: ONVIF MoveStatus not supported"
-                )
-                camera_config.onvif.autotracking.enabled = False
-                self.ptz_metrics[camera].autotracker_enabled.value = False
-                return
+        if not (
+            isinstance(move_status_supported, bool) and move_status_supported
+        ) and not (
+            isinstance(move_status_supported, str)
+            and move_status_supported.lower() == "true"
+        ):
+            logger.warning(
+                f"Disabling autotracking for {camera}: ONVIF MoveStatus not supported"
+            )
+            camera_config.onvif.autotracking.enabled = False
+            self.ptz_metrics[camera].autotracker_enabled.value = False
+            return
 
         if self.onvif.cams[camera]["init"]:
             await self.onvif.get_camera_status(camera)
