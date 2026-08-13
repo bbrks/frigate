@@ -2,8 +2,10 @@
 
 import asyncio
 import logging
+import math
 import threading
 import time
+from datetime import timedelta
 from enum import Enum
 from importlib.util import find_spec
 from pathlib import Path
@@ -15,6 +17,7 @@ from zeep.exceptions import Fault, TransportError
 
 from frigate.camera import PTZMetrics
 from frigate.config import FrigateConfig, ZoomingModeEnum
+from frigate.config.camera.onvif import MovementModeEnum
 from frigate.config.camera.updater import (
     CameraConfigUpdateEnum,
     CameraConfigUpdateSubscriber,
@@ -22,6 +25,47 @@ from frigate.config.camera.updater import (
 from frigate.util.builtin import find_by_key
 
 logger = logging.getLogger(__name__)
+
+# Relative moves are requested as -1 to 1, where the extremes correspond to an
+# object sitting at the edge of the frame. The edge is only half a frame from the
+# centre, so centering it means moving the view by half a frame width, not a
+# whole one. The tuning values are measured per full frame, which is what the
+# tuning script can observe, so convert between the two here.
+FRAME_WIDTHS_PER_MOVE_UNIT = 0.5
+
+
+def _scaled_velocity(
+    amount: float,
+    duration: float,
+    total_duration: float,
+    speed: float,
+    invert: bool,
+    min_velocity: float,
+) -> float:
+    """Velocity for one axis of an emulated relative move.
+
+    Args:
+        amount: Requested travel for this axis, sign gives the direction
+        duration: Seconds this axis needs at the configured speed
+        total_duration: Seconds the combined move will run for
+        speed: Configured velocity for this axis
+        invert: Reverse the direction for cameras wired the other way
+        min_velocity: Velocities below this are treated as unachievable
+
+    Pan and tilt are halted by a single ONVIF stop, so the axis needing less
+    travel runs proportionally slower rather than stopping early. Motors
+    typically ignore very low velocities instead of moving slowly, so those are
+    dropped to zero to avoid commanding a move that silently does nothing.
+    """
+    if duration <= 0 or total_duration <= 0:
+        return 0.0
+
+    velocity = speed * (duration / total_duration)
+
+    if velocity < min_velocity:
+        return 0.0
+
+    return math.copysign(velocity, -amount if invert else amount)
 
 
 class OnvifCommandEnum(str, Enum):
@@ -339,10 +383,50 @@ class OnvifController:
             except (AttributeError, TypeError):
                 fov_space_id = None
 
-        autotracking_config = self.config.cameras[camera_name].onvif.autotracking
+        onvif_config = self.config.cameras[camera_name].onvif
+        autotracking_config = onvif_config.autotracking
         autotracking_enabled = (
             autotracking_config.enabled_in_config and autotracking_config.enabled
         )
+
+        native_fov_supported = (
+            fov_space_id is not None
+            and configs.DefaultRelativePanTiltTranslationSpace is not None
+        )
+
+        # Some PTZs (many Reolink models, most cheap PTZs) implement no positional
+        # move primitive at all: no RelativeMove and no AbsoluteMove, only
+        # ContinuousMove. For those, a relative move is emulated by running the
+        # motor at a known velocity for a computed duration (dead reckoning).
+        continuous_pt_supported = bool(configs.DefaultContinuousPanTiltVelocitySpace)
+        emulate_relative_move = not native_fov_supported and continuous_pt_supported
+
+        if onvif_config.movement_mode == MovementModeEnum.relative:
+            # user pinned the native command, never emulate
+            emulate_relative_move = False
+        elif onvif_config.movement_mode == MovementModeEnum.continuous:
+            if continuous_pt_supported:
+                # user pinned emulation, use it even when the camera claims FOV support
+                emulate_relative_move = True
+            else:
+                logger.warning(
+                    f"{camera_name}: movement_mode is continuous but the camera does not support ONVIF ContinuousMove for pan/tilt"
+                )
+
+        self.cams[camera_name]["emulate_relative_move"] = emulate_relative_move
+
+        if emulate_relative_move:
+            # kept separate from the manual move request so the timeout and
+            # velocity set per emulated move never leak into manual PTZ control
+            emulated_move_request = ptz.create_type("ContinuousMove")
+            emulated_move_request.ProfileToken = profile.token
+            self.cams[camera_name]["emulated_move_request"] = emulated_move_request
+
+            logger.info(
+                f"{camera_name}: Using timed continuous moves for relative movement, as the camera does not support FOV RelativeMove"
+                if not native_fov_supported
+                else f"{camera_name}: Using timed continuous moves for relative movement, as configured"
+            )
 
         # these are local and cost nothing to build, and autotracking can be enabled
         # after a camera is initialized, so always create them rather than baking the
@@ -357,10 +441,7 @@ class OnvifController:
         )
 
         # setup relative move request when FOV relative movement is supported
-        if (
-            fov_space_id is not None
-            and configs.DefaultRelativePanTiltTranslationSpace is not None
-        ):
+        if native_fov_supported:
             # one-off GetStatus to seed Translation field
             status = None
             try:
@@ -502,6 +583,30 @@ class OnvifController:
                             f"Disabling autotracking zooming for {camera_name}: Absolute zoom not supported. Exception: {e}"
                         )
 
+        # emulate the zoom ranges the autotracker expects when the camera only
+        # offers continuous zoom. Ranges are normalized so the interpolation done
+        # by the callers becomes an identity passthrough.
+        if emulate_relative_move and "zoom" in supported_features:
+            if "zoom-a" not in supported_features:
+                supported_features.extend(["zoom-a", "zoom-a-emulated"])
+                self.cams[camera_name]["absolute_zoom_range"] = {
+                    "XRange": {"Min": 0.0, "Max": 1.0}
+                }
+                self.cams[camera_name]["zoom_limits"] = None
+
+            if "zoom-r" not in supported_features:
+                supported_features.extend(["zoom-r", "zoom-r-emulated"])
+                self.cams[camera_name]["relative_zoom_range"] = {
+                    "XRange": {"Min": -1.0, "Max": 1.0}
+                }
+
+            if "zoom-a-emulated" in supported_features:
+                # there is no position feedback to correct drift, so start from the
+                # level the return preset is configured to sit at
+                self.ptz_metrics[
+                    camera_name
+                ].zoom_level.value = onvif_config.continuous_move.preset_zoom_level
+
         # disable autotracking zoom if required ranges are unavailable
         if autotracking_config.zooming != ZoomingModeEnum.disabled:
             if autotracking_config.zooming == ZoomingModeEnum.relative:
@@ -534,10 +639,12 @@ class OnvifController:
                 logger.debug(f"Focus not supported for {camera_name}: {e}")
 
         # detect FOV relative movement support
-        if (
-            fov_space_id is not None
-            and configs.DefaultRelativePanTiltTranslationSpace is not None
-        ):
+        if emulate_relative_move:
+            # emulated moves take the same -1..1 fraction of the field of view as
+            # the native command, so advertise the same feature to every consumer.
+            # The extra tag lets the UI and the config wizard report how it is done.
+            supported_features.extend(["pt-r-fov", "pt-r-fov-emulated"])
+        elif native_fov_supported:
             supported_features.append("pt-r-fov")
             self.cams[camera_name]["relative_fov_range"] = (
                 ptz_config.Spaces.RelativePanTiltTranslationSpace[fov_space_id]
@@ -547,17 +654,31 @@ class OnvifController:
         self.cams[camera_name]["init"] = True
         return True
 
-    async def _stop(self, camera_name: str) -> None:
+    async def _stop(
+        self, camera_name: str, pan_tilt: bool = True, zoom: bool = True
+    ) -> None:
+        """Stop camera movement.
+
+        Args:
+            camera_name: The camera to stop
+            pan_tilt: Stop the pan/tilt motors
+            zoom: Stop the zoom motor
+
+        Stopping a single axis lets emulated moves run pan/tilt and zoom
+        concurrently and end them at different times.
+        """
         move_request = self.cams[camera_name]["move_request"]
         await self.cams[camera_name]["ptz"].Stop(
             {
                 "ProfileToken": move_request.ProfileToken,
-                "PanTilt": True,
-                "Zoom": True,
+                "PanTilt": pan_tilt,
+                "Zoom": zoom,
             }
         )
         if (
-            "focus" in self.cams[camera_name]["features"]
+            pan_tilt
+            and zoom
+            and "focus" in self.cams[camera_name]["features"]
             and self.cams[camera_name]["video_source_token"]
             and self.cams[camera_name]["imaging"] is not None
         ):
@@ -569,7 +690,9 @@ class OnvifController:
                 await self.cams[camera_name]["imaging"].Stop(stop_request)
             except (Fault, ONVIFError, TransportError, Exception) as e:
                 logger.warning(f"Failed to stop focus for {camera_name}: {e}")
-        self.cams[camera_name]["active"] = False
+
+        if pan_tilt and zoom:
+            self.cams[camera_name]["active"] = False
 
     async def _move(self, camera_name: str, command: OnvifCommandEnum) -> None:
         if self.cams[camera_name]["active"]:
@@ -637,6 +760,14 @@ class OnvifController:
             ].frame_time.value
             self.ptz_metrics[camera_name].stop_time.value = 0
 
+        if self.cams[camera_name].get("emulate_relative_move"):
+            try:
+                await self._move_relative_continuous(camera_name, pan, tilt, zoom)
+            finally:
+                self.cams[camera_name]["active"] = False
+                self._mark_motor_stopped(camera_name)
+            return
+
         move_request = self.cams[camera_name]["relative_move_request"]
 
         # function takes in -1 to 1 for pan and tilt, interpolate to the values of the camera.
@@ -690,6 +821,204 @@ class OnvifController:
 
         self.cams[camera_name]["active"] = False
 
+    def _mark_motor_stopped(self, camera_name: str) -> None:
+        """Record that an emulated move has finished.
+
+        Emulated moves know exactly when they start and stop, so they report it
+        directly instead of waiting for the camera to say so. Many cameras that
+        need emulation advertise the ONVIF MoveStatus capability but never
+        actually leave the IDLE state, which would otherwise tell the autotracker
+        a move had finished while the motor was still turning.
+        """
+        if not self.ptz_metrics[camera_name].autotracker_enabled.value:
+            return
+
+        self.ptz_metrics[camera_name].stop_time.value = self.ptz_metrics[
+            camera_name
+        ].frame_time.value
+        self.ptz_metrics[camera_name].motor_stopped.set()
+
+        logger.debug(
+            f"{camera_name}: PTZ stop time: {self.ptz_metrics[camera_name].frame_time.value}"
+        )
+
+    async def _move_relative_continuous(
+        self, camera_name: str, pan: float, tilt: float, zoom: float
+    ) -> None:
+        """Emulate a FOV RelativeMove using a timed ContinuousMove.
+
+        Args:
+            camera_name: The camera to move
+            pan: Horizontal movement as a fraction of the frame width, -1 to 1
+            tilt: Vertical movement as a fraction of the frame height, -1 to 1
+            zoom: Zoom translation, -1 to 1
+
+        Cameras without a positional move primitive can only be driven by
+        velocity, so the requested distance is converted into a duration using
+        the measured time to traverse one full frame. There is no position
+        feedback, so this is dead reckoning and depends on accurate tuning.
+        """
+        tuning = self.config.cameras[camera_name].onvif.continuous_move
+
+        # Leaving a stationary object slightly off centre is better than chasing
+        # it. Dead reckoning cannot land exactly on the middle, so without a dead
+        # zone the camera corrects, overshoots, and corrects back indefinitely.
+        if tuning.dead_zone:
+            if abs(pan) * FRAME_WIDTHS_PER_MOVE_UNIT <= tuning.dead_zone:
+                pan = 0.0
+            if abs(tilt) * FRAME_WIDTHS_PER_MOVE_UNIT <= tuning.dead_zone:
+                tilt = 0.0
+
+        def duration_for(amount: float, seconds_per_frame: float) -> float:
+            duration = (
+                abs(amount)
+                * FRAME_WIDTHS_PER_MOVE_UNIT
+                * seconds_per_frame
+                * tuning.gain
+            )
+            # below this the ONVIF round trip, not motor travel, dominates
+            if duration < tuning.min_move_seconds:
+                return 0.0
+
+            # A motor starting from rest covers less ground per second while it
+            # is still accelerating, so the command has to run longer than the
+            # sustained speed alone would suggest. Added after the skip check so
+            # it never resurrects a move that was meant to be suppressed.
+            duration += tuning.ramp_seconds
+
+            return min(duration, tuning.max_move_seconds)
+
+        # Zooming in narrows the field of view, so a frame covers less of the
+        # scene and the motor crosses it in proportionally less time. Without
+        # this correction a camera tuned while zoomed out overshoots by roughly
+        # the zoom ratio once it has zoomed in.
+        magnification = 1.0 + self.ptz_metrics[camera_name].zoom_level.value * (
+            tuning.zoom_magnification - 1.0
+        )
+
+        pan_duration = duration_for(pan, tuning.pan_fov_seconds / magnification)
+        tilt_duration = duration_for(tilt, tuning.tilt_fov_seconds / magnification)
+        # zoom is a fraction of the whole zoom range rather than a position in
+        # frame, so it does not get the half frame conversion
+        zoom_duration = duration_for(zoom, tuning.zoom_range_seconds * 2)
+
+        # pan and tilt share a single stop command, so they must end together
+        pan_tilt_duration = max(pan_duration, tilt_duration)
+
+        if pan_tilt_duration == 0 and zoom_duration == 0:
+            logger.debug(
+                f"{camera_name}: Emulated relative move too small to actuate, skipping"
+            )
+            return
+
+        velocity: dict[str, Any] = {}
+
+        if pan_tilt_duration > 0:
+            velocity["PanTilt"] = {
+                "x": _scaled_velocity(
+                    pan,
+                    pan_duration,
+                    pan_tilt_duration,
+                    tuning.pan_speed,
+                    tuning.invert_pan,
+                    tuning.min_velocity,
+                ),
+                "y": _scaled_velocity(
+                    tilt,
+                    tilt_duration,
+                    pan_tilt_duration,
+                    tuning.tilt_speed,
+                    tuning.invert_tilt,
+                    tuning.min_velocity,
+                ),
+            }
+
+        if zoom_duration > 0:
+            velocity["Zoom"] = {"x": math.copysign(tuning.zoom_speed, zoom)}
+
+        logger.debug(
+            f"{camera_name}: Emulated relative move pan: {pan} tilt: {tilt} zoom: {zoom} "
+            f"velocity: {velocity} pan/tilt duration: {pan_tilt_duration} zoom duration: {zoom_duration}"
+        )
+
+        if not tuning.per_axis_stop and pan_tilt_duration > 0 and zoom_duration > 0:
+            # camera cannot stop one axis at a time, so move them in turn
+            await self._timed_continuous_move(
+                camera_name, {"PanTilt": velocity["PanTilt"]}, pan_tilt_duration
+            )
+            await self._timed_continuous_move(
+                camera_name, {"Zoom": velocity["Zoom"]}, zoom_duration
+            )
+        else:
+            await self._timed_continuous_move(
+                camera_name,
+                velocity,
+                pan_tilt_duration,
+                zoom_duration,
+            )
+
+        if (
+            zoom_duration > 0
+            and "zoom-a-emulated" in self.cams[camera_name]["features"]
+        ):
+            # no feedback exists to read the real level back, so track it ourselves
+            level = self.ptz_metrics[camera_name].zoom_level.value + zoom
+            self.ptz_metrics[camera_name].zoom_level.value = min(max(level, 0.0), 1.0)
+
+    async def _timed_continuous_move(
+        self,
+        camera_name: str,
+        velocity: dict[str, Any],
+        pan_tilt_duration: float = 0.0,
+        zoom_duration: float = 0.0,
+    ) -> None:
+        """Run the motors at the given velocity, stopping each axis on its own timer."""
+        move_request = self.cams[camera_name]["emulated_move_request"]
+        move_request.Velocity = velocity
+
+        # failsafe so the camera halts on its own if Frigate dies mid-move. Cameras
+        # clamp this to their own supported range, so it is a backstop only and the
+        # explicit stops below remain the primary mechanism.
+        move_request.Timeout = timedelta(
+            seconds=max(pan_tilt_duration, zoom_duration) + 5
+        )
+
+        try:
+            await self.cams[camera_name]["ptz"].ContinuousMove(move_request)
+        except (Fault, ONVIFError, TransportError, Exception) as e:
+            logger.warning(
+                f"Onvif sending continuous move request to {camera_name} failed: {e}"
+            )
+            return
+
+        # stop each axis as its own timer expires so they can run concurrently
+        stops = sorted(
+            (duration, axis)
+            for duration, axis in (
+                (pan_tilt_duration, "pan_tilt"),
+                (zoom_duration, "zoom"),
+            )
+            if duration > 0
+        )
+
+        elapsed = 0.0
+        try:
+            for duration, axis in stops:
+                await asyncio.sleep(duration - elapsed)
+                elapsed = duration
+                await self._stop(
+                    camera_name,
+                    pan_tilt=axis == "pan_tilt",
+                    zoom=axis == "zoom",
+                )
+        finally:
+            # belt and braces: a full stop in case the camera ignored a per-axis
+            # stop, or the move was cancelled partway through
+            try:
+                await self._stop(camera_name)
+            except (Fault, ONVIFError, TransportError, Exception) as e:
+                logger.warning(f"Failed to stop {camera_name} after move: {e}")
+
     async def _move_to_preset(self, camera_name: str, preset: str) -> None:
         preset = preset.lower()
 
@@ -709,6 +1038,13 @@ class OnvifController:
                 "PresetToken": preset_token,
             }
         )
+
+        if "zoom-a-emulated" in self.cams[camera_name]["features"]:
+            # dead reckoned zoom has no feedback to correct its drift, so use the
+            # known level of the preset the camera just moved to as a resync point
+            self.ptz_metrics[camera_name].zoom_level.value = self.config.cameras[
+                camera_name
+            ].onvif.continuous_move.preset_zoom_level
 
         self.cams[camera_name]["active"] = False
 
@@ -755,6 +1091,20 @@ class OnvifController:
             camera_name
         ].frame_time.value
         self.ptz_metrics[camera_name].stop_time.value = 0
+
+        if "zoom-a-emulated" in self.cams[camera_name]["features"]:
+            try:
+                # the camera cannot be told to go to a level, so travel the
+                # difference from where dead reckoning believes it currently is
+                current = self.ptz_metrics[camera_name].zoom_level.value
+                await self._move_relative_continuous(
+                    camera_name, 0, 0, min(max(zoom, 0.0), 1.0) - current
+                )
+            finally:
+                self.cams[camera_name]["active"] = False
+                self._mark_motor_stopped(camera_name)
+            return
+
         move_request = self.cams[camera_name]["absolute_move_request"]
 
         # function takes in 0 to 1 for zoom, interpolate to the values of the camera.
@@ -1019,6 +1369,13 @@ class OnvifController:
                 f"{camera_name}: Pan/tilt status: {pan_tilt_status}, Zoom status: {zoom_status}"
             )
 
+            if self.cams[camera_name].get("emulate_relative_move"):
+                # Emulated moves time themselves and report their own start and
+                # stop, which is more accurate than polling. Cameras needing
+                # emulation also commonly report IDLE without interruption even
+                # while moving, so trusting this reading would end a move early.
+                return
+
             if pan_tilt_status == "IDLE" and (
                 zoom_status is None or zoom_status == "IDLE"
             ):
@@ -1047,9 +1404,12 @@ class OnvifController:
                     ].frame_time.value
                     self.ptz_metrics[camera_name].stop_time.value = 0
 
+            # an emulated zoom level is dead reckoned and has no camera position to
+            # read back, so leave the tracked value alone in that case
             if (
                 self.config.cameras[camera_name].onvif.autotracking.zooming
                 != ZoomingModeEnum.disabled
+                and "zoom-a-emulated" not in self.cams[camera_name]["features"]
             ):
                 # store absolute zoom level as 0 to 1 interpolated from the values of the camera
                 self.ptz_metrics[camera_name].zoom_level.value = numpy.interp(

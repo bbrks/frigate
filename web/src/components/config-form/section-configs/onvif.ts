@@ -7,6 +7,10 @@ const onvif: SectionConfigOverrides = {
       autotracking: "/configuration/autotracking",
       "autotracking.calibrate_on_startup":
         "/configuration/autotracking#calibration",
+      movement_mode:
+        "/configuration/autotracking#cameras-without-fov-relativemove",
+      continuous_move:
+        "/configuration/autotracking#measuring-your-cameras-movement",
     },
     fieldOrder: [
       "host",
@@ -16,13 +20,22 @@ const onvif: SectionConfigOverrides = {
       "profile",
       "tls_insecure",
       "ignore_time_mismatch",
+      "movement_mode",
+      "continuous_move",
       "autotracking",
     ],
     hiddenFields: [
       "autotracking.enabled_in_config",
       "autotracking.movement_weights",
     ],
-    advancedFields: ["tls_insecure", "ignore_time_mismatch"],
+    // continuous_move is a block of measured tuning values that only matter for
+    // cameras without FOV RelativeMove, so keep it out of the default view
+    advancedFields: [
+      "tls_insecure",
+      "ignore_time_mismatch",
+      "movement_mode",
+      "continuous_move",
+    ],
     overrideFields: [],
     restartRequired: ["autotracking.calibrate_on_startup"],
     fieldMessages: [
@@ -69,6 +82,12 @@ const onvif: SectionConfigOverrides = {
             size: "xs",
             enumI18nPrefix: "onvif.autotracking.zooming",
           },
+        },
+      },
+      movement_mode: {
+        "ui:options": {
+          size: "xs",
+          enumI18nPrefix: "onvif.movement_mode",
         },
       },
     },

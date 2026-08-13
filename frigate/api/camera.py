@@ -810,6 +810,9 @@ async def onvif_probe(
         ptz_supported = False
         presets_count = 0
         autotrack_supported = False
+        # cameras with no positional move command can still autotrack, using timed
+        # continuous moves, but only after the movement tuning has been measured
+        autotrack_requires_tuning = False
 
         try:
             ptz_service = await onvif_camera.create_ptz_service()
@@ -845,6 +848,7 @@ async def onvif_probe(
             if ptz_supported and first_profile_token and ptz_config_token:
                 # First check for FOV relative movement support
                 pt_r_fov_supported = False
+                continuous_pt_supported = False
                 try:
                     config_request = ptz_service.create_type("GetConfigurationOptions")
                     config_request.ConfigurationToken = ptz_config_token
@@ -869,6 +873,15 @@ async def onvif_probe(
                                 else None
                             )
 
+                            continuous_pt_supported = bool(
+                                getattr(spaces, "ContinuousPanTiltVelocitySpace", None)
+                                or (
+                                    spaces.get("ContinuousPanTiltVelocitySpace")
+                                    if isinstance(spaces, dict)
+                                    else None
+                                )
+                            )
+
                             if rel_pan_tilt_space:
                                 # Look for FOV space
                                 for i, space in enumerate(rel_pan_tilt_space):
@@ -890,8 +903,10 @@ async def onvif_probe(
                     logger.debug(f"Failed to check FOV relative movement: {e}")
                     pt_r_fov_supported = False
 
-                # Now check for MoveStatus support via GetServiceCapabilities
-                if pt_r_fov_supported:
+                # Now check for MoveStatus support via GetServiceCapabilities.
+                # Autotracking needs it either way, whether the moves come from
+                # the camera's own FOV RelativeMove or are emulated.
+                if pt_r_fov_supported or continuous_pt_supported:
                     try:
                         service_capabilities_request = ptz_service.create_type(
                             "GetServiceCapabilities"
@@ -935,10 +950,19 @@ async def onvif_probe(
 
                         # Autotracking is supported if both conditions are met
                         autotrack_supported = pt_r_fov_supported and move_status_capable
+                        autotrack_requires_tuning = (
+                            not pt_r_fov_supported
+                            and continuous_pt_supported
+                            and move_status_capable
+                        )
 
                         if autotrack_supported:
                             logger.debug(
                                 "Autotracking fully supported (pt-r-fov + MoveStatus)"
+                            )
+                        elif autotrack_requires_tuning:
+                            logger.debug(
+                                "Autotracking supported with timed continuous moves (no pt-r-fov), requires movement tuning"
                             )
                         else:
                             logger.debug(
@@ -947,6 +971,7 @@ async def onvif_probe(
                     except Exception as e:
                         logger.debug(f"Failed to check MoveStatus support: {e}")
                         autotrack_supported = False
+                        autotrack_requires_tuning = False
 
         except Exception as e:
             logger.debug(f"Failed to probe PTZ service: {e}")
@@ -962,6 +987,7 @@ async def onvif_probe(
             "ptz_supported": ptz_supported,
             "presets_count": presets_count,
             "autotrack_supported": autotrack_supported,
+            "autotrack_requires_tuning": autotrack_requires_tuning,
         }
 
         # Gather RTSP candidates

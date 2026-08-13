@@ -24,9 +24,9 @@ When tracking has ended, Frigate will return to the camera firmware's PTZ preset
 
 Frigate autotracking functions with PTZ cameras capable of relative movement within the field of view (as specified in the [ONVIF spec](https://www.onvif.org/specs/srv/ptz/ONVIF-PTZ-Service-Spec-v1712.pdf) as `RelativePanTiltTranslationSpace` having a `TranslationSpaceFov` entry).
 
-Many cheaper or older PTZs may not support this standard. Frigate will report an error message in the log and disable autotracking if your PTZ is unsupported.
+Many cheaper or older PTZs may not support this standard. Cameras that only support ONVIF `ContinuousMove` can still autotrack, but they require extra configuration and manual tuning. See [Cameras without FOV RelativeMove](#cameras-without-fov-relativemove) below. Frigate will report an error message in the log and disable autotracking if your PTZ supports neither method.
 
-The FeatureList on the [ONVIF Conformant Products Database](https://www.onvif.org/conformant-products/) can provide a starting point to determine a camera's compatibility with Frigate's autotracking. Look to see if a camera lists `PTZRelative`, `PTZRelativePanTilt` and/or `PTZRelativeZoom`. These features are required for autotracking, but some cameras still fail to respond even if they claim support.
+The FeatureList on the [ONVIF Conformant Products Database](https://www.onvif.org/conformant-products/) can provide a starting point to determine a camera's compatibility with Frigate's autotracking. Look to see if a camera lists `PTZRelative`, `PTZRelativePanTilt` and/or `PTZRelativeZoom`. These features allow autotracking to work without any tuning, but some cameras still fail to respond even if they claim support.
 
 A growing list of cameras and brands that have been reported by users to work with Frigate's autotracking can be found [here](cameras.md).
 
@@ -68,6 +68,8 @@ Navigate to <NavPath path="Settings > Camera configuration > ONVIF" /> for the d
 | **Required Zones**      | Zones an object must enter to begin autotracking                                                                                     |
 | **Return Preset**       | Name of ONVIF preset in camera firmware to return to when tracking ends (default: home)                                              |
 | **Return timeout**      | Seconds to delay before returning to preset (default: 10)                                                                            |
+
+Cameras without FOV RelativeMove also gain **Movement mode** and **Continuous move tuning** in the same ONVIF section, under **Advanced**. See [Cameras without FOV RelativeMove](#cameras-without-fov-relativemove).
 
 </TabItem>
 <TabItem value="yaml">
@@ -156,6 +158,97 @@ You can recalibrate at any time by removing the `movement_weights` parameter, se
 
 If you initially calibrate with zooming disabled and then enable zooming at a later point, you should also recalibrate.
 
+## Cameras without FOV RelativeMove
+
+Some PTZs implement no positional move command at all. They accept only ONVIF `ContinuousMove`, which starts the motor at a velocity and runs until it is told to stop, and their `GetStatus` reports no position. Most Reolink PTZs behave this way.
+
+For these cameras Frigate can emulate a relative move by running the motor at a known velocity for a calculated duration. Because nothing reports where the camera actually ended up, this is dead reckoning, and it is only as accurate as the timing values you give it. Expect it to be less precise than a camera with native FOV RelativeMove support.
+
+Your camera must still report the ONVIF `MoveStatus` parameter. Frigate has no way to tell when a move has finished without it.
+
+### Measuring your camera's movement
+
+The one value that cannot be guessed is how long your camera takes to pan across one full frame width. A script is included to measure it by moving the camera and comparing video frames from before and after each move:
+
+```bash
+python3 testing-scripts/ptz_continuous_tune.py \
+  --host 192.168.1.100 --user frigate --password your_password \
+  --stream rtsp://frigate:your_password@192.168.1.100:554/h264Preview_01_sub \
+  --preset home
+```
+
+Point the camera at a static, well lit scene with plenty of detail first. Blank walls and moving subjects both produce unusable measurements. Stop any other software that controls the camera while the script runs, including any other Frigate instance.
+
+The script reports what your camera supports, checks whether `MoveStatus` changes during a move, and prints a configuration block you can copy into your config.
+
+### Configuration
+
+```yaml
+cameras:
+  your_camera:
+    onvif:
+      host: 192.168.1.100
+      user: frigate
+      password: your_password
+      # emulate relative movement with timed continuous moves
+      movement_mode: continuous
+      continuous_move:
+        # velocities the measurements below were taken at
+        pan_speed: 0.5
+        tilt_speed: 0.5
+        # seconds of movement needed to travel one full frame, from the script
+        pan_fov_seconds: 1.2
+        tilt_fov_seconds: 0.9
+        # reverse an axis if the camera moves the wrong way
+        invert_pan: false
+        invert_tilt: false
+      autotracking:
+        enabled: true
+        track:
+          - person
+        required_zones:
+          - driveway
+        return_preset: home
+```
+
+`movement_mode` defaults to `auto`, which uses your camera's own FOV RelativeMove when it has it and falls back to timed continuous moves when it does not. Set it to `continuous` to force emulation on a camera whose firmware claims FOV RelativeMove support but does not honor it, or to `relative` to disable emulation entirely.
+
+Calibration works normally on these cameras and is still recommended. It measures the real round trip time and travel rate of your emulated moves, which Frigate uses to predict where an object will be once a move completes.
+
+### Tuning
+
+`pan_fov_seconds` and `tilt_fov_seconds` are the time to move the view by **one full frame**, which is what the tuning script measures. Note that an object at the very edge of the frame is only half a frame from the centre, so a move to centre it takes half that time. Frigate accounts for this; you do not need to.
+
+If the camera consistently travels too far, your `*_fov_seconds` values are too high: the camera is faster than they claim. Halve them if it overshoots by roughly double. If it consistently falls short, raise them.
+
+If it lands in about the right place but then hunts back and forth around a stationary object, set a `dead_zone`. Dead reckoning cannot land exactly on the centre, so without one the camera corrects, overshoots slightly, and corrects back indefinitely. A `dead_zone` of `0.15` lets the object sit anywhere in the middle 30% of the frame before the camera moves at all, which is usually enough to settle it. It applies to each axis separately.
+
+`gain` is the other lever on hunting: it scales every move duration, and the default of `0.8` deliberately undershoots so tracking converges. Lower it if a dead zone alone does not settle things, at the cost of taking more moves to catch a fast object.
+
+:::note
+
+Measure the timing values with the camera at the zoom level your `return_preset` uses. Zooming in narrows the field of view, so the same movement covers proportionally more of the frame. Set `zoom_magnification` to your camera's optical zoom ratio and Frigate corrects for this automatically; leave it at `1.0` and a camera tuned while zoomed out will overshoot by roughly the zoom ratio once zoomed in.
+
+:::
+
+If the camera barely moves for small corrections, your motor is likely ignoring low velocities. Raise `min_velocity`, or raise `pan_speed` and `tilt_speed` and re-measure.
+
+If small corrections are skipped entirely, lower `min_move_seconds`. Moves shorter than this are dropped because the ONVIF round trip, rather than motor travel, would dominate them.
+
+`max_move_seconds` caps any single move, limiting how far the camera can swing from one bad detection.
+
+### Zooming
+
+Cameras in this mode usually have no absolute zoom position either, so the zoom level is dead reckoned the same way, using `zoom_range_seconds`. It has no feedback to correct drift, so Frigate resets its estimate to `preset_zoom_level` every time the camera returns to `return_preset`. Set that to the zoom level your return preset is saved at.
+
+Get pan and tilt tracking well before enabling zooming. Then:
+
+1. Measure `zoom_range_seconds`, the time the motor takes to travel from fully wide to fully zoomed at `zoom_speed`.
+2. Set `zoom_magnification` to your lens's optical zoom ratio, so pan and tilt stay accurate at every zoom level.
+3. Set `zooming: absolute`. Frigate drives zoom separately from pan and tilt in this mode, which is the more forgiving of the two.
+
+`zooming: relative` moves zoom at the same time as pan and tilt. It needs the camera to honor an ONVIF stop that targets a single axis; if yours ignores that, set `per_axis_stop: false` and Frigate will move the axes in sequence instead.
+
 ## Best practices and considerations
 
 Every PTZ camera is different, so autotracking may not perform ideally in every situation. This experimental feature was initially developed using an EmpireTech/Dahua SD1A404XB-GNR.
@@ -203,7 +296,9 @@ When comparing models:
 
 <FaqItem id="does-autotracking-work-with-reolink-ptz-cameras" question="Does autotracking work with Reolink PTZ cameras?">
 
-No. Reolink cameras (including the TrackMix series) lack the ONVIF FOV RelativeMove firmware support that Frigate's autotracker requires, so autotracking will not work with any current Reolink PTZ. Their video streams and basic PTZ controls still work in Frigate. If you want object tracking on a Reolink PTZ, you will need to use the tracking feature built into the camera's firmware, which is proprietary and operates independently of Frigate.
+Not out of the box, but it can work with extra setup. Reolink cameras (including the TrackMix series) lack the ONVIF FOV RelativeMove firmware support that Frigate's autotracker normally uses. They do support ONVIF `ContinuousMove`, so you can set `movement_mode: continuous` and measure the movement timing values described in [Cameras without FOV RelativeMove](#cameras-without-fov-relativemove).
+
+Be aware this is dead reckoning: nothing on the camera reports where it actually ended up, so tracking is less precise than on a camera with native support, and it needs per-camera tuning. Check that your model reports the ONVIF `MoveStatus` parameter, which the included tuning script will tell you. If you would rather not tune anything, the tracking feature built into the camera's firmware is proprietary and operates independently of Frigate.
 
 </FaqItem>
 

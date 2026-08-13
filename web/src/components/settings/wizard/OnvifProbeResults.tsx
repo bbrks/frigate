@@ -173,16 +173,20 @@ export default function OnvifProbeResults({
                 </span>
               </div>
             )}
-            {probeResult.ptz_supported && probeResult.autotrack_supported && (
-              <div>
-                <span className="text-muted-foreground">
-                  {t("cameraWizard.step2.autotrackingSupport")}:
-                </span>{" "}
-                <span className="text-primary-variant">
-                  {t("button.yes", { ns: "common" })}
-                </span>
-              </div>
-            )}
+            {probeResult.ptz_supported &&
+              (probeResult.autotrack_supported ||
+                probeResult.autotrack_requires_tuning) && (
+                <div>
+                  <span className="text-muted-foreground">
+                    {t("cameraWizard.step2.autotrackingSupport")}:
+                  </span>{" "}
+                  <span className="text-primary-variant">
+                    {probeResult.autotrack_supported
+                      ? t("button.yes", { ns: "common" })
+                      : t("cameraWizard.step2.autotrackingRequiresTuning")}
+                  </span>
+                </div>
+              )}
             {probeResult.ptz_supported &&
               probeResult.presets_count !== undefined && (
                 <div>

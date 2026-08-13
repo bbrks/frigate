@@ -798,6 +798,82 @@
       "label": "ONVIF profile",
       "description": "Specific ONVIF media profile to use for PTZ control, matched by token or name. If not set, the first profile with valid PTZ configuration is selected automatically."
     },
+    "movement_mode": {
+      "label": "Movement mode",
+      "description": "How PTZ moves are performed: auto (use the camera's FOV RelativeMove when available, otherwise fall back to timed continuous moves), relative (require FOV RelativeMove), or continuous (always use timed continuous moves)."
+    },
+    "continuous_move": {
+      "label": "Continuous move tuning",
+      "description": "Tuning for cameras that lack FOV RelativeMove and must be driven by timed continuous moves.",
+      "pan_speed": {
+        "label": "Pan speed",
+        "description": "ONVIF pan velocity used for continuous moves, as a fraction of the camera's maximum speed."
+      },
+      "tilt_speed": {
+        "label": "Tilt speed",
+        "description": "ONVIF tilt velocity used for continuous moves, as a fraction of the camera's maximum speed."
+      },
+      "zoom_speed": {
+        "label": "Zoom speed",
+        "description": "ONVIF zoom velocity used for continuous moves, as a fraction of the camera's maximum speed."
+      },
+      "pan_fov_seconds": {
+        "label": "Seconds to pan one frame width",
+        "description": "Seconds of movement at pan_speed needed to pan across one full frame width. Measure this with the PTZ tuning script."
+      },
+      "tilt_fov_seconds": {
+        "label": "Seconds to tilt one frame height",
+        "description": "Seconds of movement at tilt_speed needed to tilt across one full frame height. Measure this with the PTZ tuning script."
+      },
+      "zoom_range_seconds": {
+        "label": "Seconds to cross the zoom range",
+        "description": "Seconds of movement at zoom_speed needed to travel the full optical zoom range."
+      },
+      "zoom_magnification": {
+        "label": "Optical zoom ratio",
+        "description": "The camera's optical zoom ratio, for example 3.0 for a 3x lens. Zooming in narrows the field of view, so the same movement covers more of the frame; this lets pan and tilt stay accurate while zoomed. Leave at 1.0 to disable the correction."
+      },
+      "gain": {
+        "label": "Movement gain",
+        "description": "Scales every computed move duration. Values below 1 deliberately undershoot so tracking converges instead of oscillating around the target."
+      },
+      "dead_zone": {
+        "label": "Dead zone",
+        "description": "How far from the centre an object may sit, as a fraction of the frame, before the camera moves at all. 0.15 lets it wander anywhere in the middle 30% of the frame. Raise this if the camera hunts back and forth around a stationary object."
+      },
+      "ramp_seconds": {
+        "label": "Motor ramp time",
+        "description": "Time the motor spends getting up to speed, added to every move. A motor accelerating from rest covers less ground per second at the start, so without this correction short moves fall short and long ones overshoot."
+      },
+      "min_move_seconds": {
+        "label": "Minimum move duration",
+        "description": "Moves shorter than this are skipped, because ONVIF round trip time rather than motor travel would dominate them."
+      },
+      "max_move_seconds": {
+        "label": "Maximum move duration",
+        "description": "Upper bound on any single continuous move, limiting how far the camera can travel from one bad detection."
+      },
+      "min_velocity": {
+        "label": "Minimum velocity",
+        "description": "Velocities scaled below this value are dropped to zero, since most motors ignore very low speeds instead of moving slowly."
+      },
+      "invert_pan": {
+        "label": "Invert pan",
+        "description": "Reverse the pan direction if the camera moves the wrong way during tracking."
+      },
+      "invert_tilt": {
+        "label": "Invert tilt",
+        "description": "Reverse the tilt direction if the camera moves the wrong way during tracking."
+      },
+      "per_axis_stop": {
+        "label": "Stop axes independently",
+        "description": "Stop pan/tilt and zoom separately so they can move concurrently. Disable if the camera ignores a Stop that targets only one axis."
+      },
+      "preset_zoom_level": {
+        "label": "Preset zoom level",
+        "description": "Zoom level assumed to be active after returning to the autotracking return preset. Used to resync the estimated zoom level, which has no feedback to correct drift."
+      }
+    },
     "autotracking": {
       "label": "Autotracking",
       "description": "Automatically track moving objects and keep them centered in the frame using PTZ camera movements.",

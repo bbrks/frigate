@@ -347,6 +347,7 @@
       "profiles": "Profiles",
       "ptzSupport": "PTZ Support",
       "autotrackingSupport": "Autotracking Support",
+      "autotrackingRequiresTuning": "Yes, with movement tuning",
       "presets": "Presets",
       "rtspCandidates": "RTSP Candidates",
       "rtspCandidatesDescription": "The following RTSP URLs were found from the camera probe. Test the connection to view stream metadata.",
@@ -1901,6 +1902,11 @@
         "absolute": "Absolute",
         "relative": "Relative"
       }
+    },
+    "movement_mode": {
+      "auto": "Auto",
+      "relative": "Relative (FOV)",
+      "continuous": "Continuous (timed)"
     }
   },
   "modelSize": {

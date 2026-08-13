@@ -1013,6 +1013,59 @@ cameras:
       # If not set, the first profile with valid PTZ configuration is selected automatically.
       # Use this when your camera has multiple ONVIF profiles and you need to select a specific one.
       profile: None
+      # Optional: how PTZ moves are performed (default: shown below).
+      # Available options are: auto, relative, and continuous
+      #   auto - use the camera's FOV RelativeMove when available, otherwise emulate
+      #          it with timed continuous moves
+      #   relative - require FOV RelativeMove, never emulate
+      #   continuous - always emulate with timed continuous moves, for cameras whose
+      #                firmware claims FOV RelativeMove support but ignores it
+      movement_mode: auto
+      # Optional: tuning for cameras driven by timed continuous moves.
+      # Only used when movement mode resolves to continuous. These cameras have no
+      # position feedback, so movement is dead reckoned and the timing values below
+      # must be measured with testing-scripts/ptz_continuous_tune.py
+      continuous_move:
+        # Optional: ONVIF velocities used for moves, as a fraction of maximum speed.
+        # Measurements below must be taken at these same velocities.
+        pan_speed: 0.5
+        tilt_speed: 0.5
+        zoom_speed: 0.5
+        # Optional: seconds of movement needed to travel one full frame.
+        pan_fov_seconds: 1.0
+        tilt_fov_seconds: 1.0
+        # Optional: seconds of movement to cross the full optical zoom range.
+        zoom_range_seconds: 3.0
+        # Optional: the camera's optical zoom ratio, e.g. 3.0 for a 3x lens.
+        # Zooming in narrows the field of view, so the same movement covers more
+        # of the frame. This keeps pan and tilt accurate while zoomed in.
+        # Leave at 1.0 to disable the correction.
+        zoom_magnification: 1.0
+        # Optional: scales every computed move duration. Values below 1 deliberately
+        # undershoot so tracking converges instead of oscillating around the target.
+        gain: 0.8
+        # Optional: how far from the centre an object may sit, as a fraction of the
+        # frame, before the camera moves at all. 0.15 lets it wander anywhere in the
+        # middle 30% of the frame. Raise this if the camera hunts back and forth
+        # around a stationary object. Applies to each axis separately.
+        dead_zone: 0.0
+        # Optional: moves shorter than this are skipped, because ONVIF round trip
+        # time rather than motor travel would dominate them.
+        min_move_seconds: 0.1
+        # Optional: upper bound on any single move.
+        max_move_seconds: 2.0
+        # Optional: velocities scaled below this are dropped to zero, since most
+        # motors ignore very low speeds instead of moving slowly.
+        min_velocity: 0.1
+        # Optional: reverse an axis if the camera moves the wrong way.
+        invert_pan: False
+        invert_tilt: False
+        # Optional: stop pan/tilt and zoom separately so they can move concurrently.
+        # Disable if the camera ignores a Stop that targets only one axis.
+        per_axis_stop: True
+        # Optional: zoom level assumed after returning to the autotracking return
+        # preset, used to resync the dead reckoned zoom level.
+        preset_zoom_level: 0.0
       # Optional: PTZ camera object autotracking. Keeps a moving object in
       # the center of the frame by automatically moving the PTZ camera.
       autotracking:

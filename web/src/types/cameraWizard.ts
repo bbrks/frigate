@@ -201,6 +201,9 @@ export type OnvifProbeResponse = {
   ptz_supported?: boolean;
   presets_count?: number;
   autotrack_supported?: boolean;
+  // camera has no positional move command, so autotracking works only after
+  // its movement timing has been measured and configured
+  autotrack_requires_tuning?: boolean;
   move_status_supported?: boolean;
   rtsp_candidates?: OnvifRtspCandidate[];
   message?: string;
